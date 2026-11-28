@@ -49,9 +49,9 @@ mod app {
     }
 
     const WIDTH: i32 = 288;
-    const HEIGHT: i32 = 186;
-    const MENU_W: i32 = 230;
-    const MENU_H: i32 = 207;
+    const HEIGHT: i32 = 146;
+    const MENU_W: i32 = 110;
+    const MENU_H: i32 = 40;
     const TRAY_MSG: u32 = WM_APP + 10;
     const ANIM_TIMER: usize = 1;
     const ERROR_ALREADY_EXISTS_CODE: u32 = 183;
@@ -69,11 +69,22 @@ mod app {
     static ICON: AtomicIsize = AtomicIsize::new(0);
 
     // All these values are accessed on the UI/message-loop thread only.
+    static mut FAST_TIMER: windows_sys::Win32::Foundation::HANDLE = null_mut();
+    unsafe extern "system" fn fast_tick(_: *mut std::ffi::c_void, _: u8) {
+        PostMessageW(hwnd_main(), WM_TIMER, ANIM_TIMER, 0);
+    }
+    unsafe fn stop_animation() {
+        if !FAST_TIMER.is_null() {
+            windows_sys::Win32::System::Threading::DeleteTimerQueueTimer(null_mut(), FAST_TIMER, null_mut());
+            FAST_TIMER = null_mut();
+        }
+    }
     static mut ALPHA: i32 = 255;
     static mut CLOSING: bool = false;
     static mut TWEEN_MACRO: f32 = 1.0;
     static mut TWEEN_FORTNITE: f32 = 1.0;
     static mut HOVER_MENU: i32 = -1;
+    static mut HOVER_MAIN: i32 = -1;
 
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
     fn hwnd_main() -> HWND { MAIN.load(Ordering::Relaxed) as HWND }
@@ -132,10 +143,22 @@ mod app {
 
     unsafe fn toggle(dc: HDC, x: i32, y: i32, value: f32) {
         let a = value.clamp(0.0, 1.0);
-        let bg = if a >= 0.5 { COLOR_SWITCH_ON } else { COLOR_SWITCH_OFF };
-        rounded(dc, x, y, 36, 21, 21, bg);
-        let knob_x = x + 3 + (15.0 * a).round() as i32;
-        circle(dc, knob_x, y + 3, 15, if a >= 0.5 { COLOR_BG } else { 0x00929292 });
+        let mix = |p: u32, q: u32, t: f32| -> u32 {
+            let c = |shift: u32| (((p >> shift & 255) as f32 * (1.0-t) + (q >> shift & 255) as f32 * t).round() as u32) << shift;
+            c(0)|c(8)|c(16)
+        };
+        let bg = mix(COLOR_SWITCH_OFF, COLOR_SWITCH_ON, a);
+        let knob = mix(0x00929292, COLOR_BG, a);
+        for j in 0..21 { for i in 0..36 {
+            let px = i as f32 + 0.5;
+            let py = j as f32 + 0.5;
+            let dx = px - px.clamp(10.5, 25.5);
+            let dy = py - 10.5;
+            let cover = (11.0 - (dx*dx+dy*dy).sqrt()).clamp(0.0,1.0);
+            let kx = px - (10.5 + 15.0*a);
+            let kc = (8.0 - (kx*kx+dy*dy).sqrt()).clamp(0.0,1.0);
+            SetPixelV(dc, x+i, y+j, mix(mix(COLOR_BG,bg,cover),knob,kc));
+        }}
     }
 
     unsafe fn paint_buffered(hwnd: HWND, menu: bool) {
@@ -149,32 +172,19 @@ mod app {
         fill(dc, 0, 0, w, h, COLOR_BG);
 
         if menu {
-            if !icon().is_null() { DrawIconEx(dc, 16, 12, icon(), 19, 19, 0, null_mut(), DI_NORMAL); }
-            text(dc, 45, 15, "offhours", COLOR_TEXT, true, 13);
-            fill(dc, 0, 45, w, 1, COLOR_DIVIDER);
-            let ranges = [(46, 85), (86, 125), (126, 165), (167, 206)];
-            for (i, (top, bottom)) in ranges.iter().enumerate() {
-                if HOVER_MENU == i as i32 { fill(dc, 0, *top, w, bottom - top + 1, COLOR_HOVER); }
-            }
-            text(dc, 17, 59, "Open offhours", COLOR_TEXT, false, 13);
-            text(dc, 17, 99, "Drag macro", COLOR_TEXT, false, 13);
-            text(dc, 17, 139, "Fortnite only", COLOR_TEXT, false, 13);
-            toggle(dc, MENU_W - 53, 96, TWEEN_MACRO);
-            toggle(dc, MENU_W - 53, 136, TWEEN_FORTNITE);
-            fill(dc, 0, 166, w, 1, COLOR_DIVIDER);
-            text(dc, 17, 181, "Quit offhours", COLOR_TEXT, false, 13);
+            if HOVER_MENU == 0 { rounded(dc, 4, 4, MENU_W-8, MENU_H-8, 8, COLOR_HOVER); }
+            text(dc, 18, 11, "Exit", COLOR_TEXT, false, 13);
         } else {
-            if !icon().is_null() { DrawIconEx(dc, 15, 12, icon(), 19, 19, 0, null_mut(), DI_NORMAL); }
-            text(dc, 45, 15, "offhours", COLOR_TEXT, true, 14);
-            text(dc, WIDTH - 50, 11, "−", COLOR_MUTED, false, 16);
-            text(dc, WIDTH - 27, 12, "×", COLOR_MUTED, false, 16);
+            text(dc, 18, 15, "offhours", COLOR_TEXT, true, 14);
+            if HOVER_MAIN == 0 { rounded(dc, WIDTH-57, 7, 25, 29, 6, COLOR_TEXT); }
+            if HOVER_MAIN == 1 { rounded(dc, WIDTH-31, 7, 25, 29, 6, COLOR_TEXT); }
+            text(dc, WIDTH - 50, 11, "−", if HOVER_MAIN == 0 { COLOR_BG } else { COLOR_MUTED }, false, 16);
+            text(dc, WIDTH - 27, 12, "×", if HOVER_MAIN == 1 { COLOR_BG } else { COLOR_MUTED }, false, 16);
             fill(dc, 0, 44, WIDTH, 1, COLOR_DIVIDER);
             text(dc, 18, 64, "drag macro", COLOR_TEXT, true, 13);
             text(dc, 18, 108, "fortnite only", COLOR_TEXT, true, 13);
             toggle(dc, WIDTH - 56, 62, TWEEN_MACRO);
             toggle(dc, WIDTH - 56, 106, TWEEN_FORTNITE);
-            fill(dc, 0, 148, WIDTH, 1, COLOR_DIVIDER);
-            text(dc, 18, 163, "F  ·  scroll down  ·  hold P", COLOR_MUTED, false, 11);
         }
 
         BitBlt(screen, 0, 0, w, h, dc, 0, 0, SRCCOPY);
@@ -205,13 +215,17 @@ mod app {
         }
 
         if !CLOSING && ALPHA == 255 && TWEEN_MACRO == target_macro && TWEEN_FORTNITE == target_fn {
-            KillTimer(hwnd_main(), ANIM_TIMER);
+            stop_animation();
         }
     }
 
     unsafe fn animate() {
         let wnd = hwnd_main();
-        if !wnd.is_null() { SetTimer(wnd, ANIM_TIMER, 8, None); }
+        if !wnd.is_null() && FAST_TIMER.is_null() {
+            let mut timer = null_mut();
+            windows_sys::Win32::System::Threading::CreateTimerQueueTimer(&mut timer, null_mut(), Some(fast_tick), null_mut(), 0, 5, 0);
+            FAST_TIMER = timer;
+        }
     }
 
     unsafe fn toggle_setting(first: bool) {
@@ -266,6 +280,16 @@ mod app {
                 if p.y >= 0 && p.y < 43 && p.x >= 0 && p.x < WIDTH - 57 { HTCAPTION as LRESULT }
                 else { HTCLIENT as LRESULT }
             }
+            WM_MOUSEMOVE => {
+                let x = (lp as i16) as i32;
+                let y = ((lp >> 16) as i16) as i32;
+                let next = if y < 44 && x >= WIDTH-31 { 1 } else if y < 44 && x >= WIDTH-57 { 0 } else { -1 };
+                if next != HOVER_MAIN { HOVER_MAIN = next; InvalidateRect(hwnd, null(), 0); }
+                let mut track = windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT { cbSize: size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32, dwFlags: 2, hwndTrack: hwnd, dwHoverTime: 0 };
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
+                0
+            }
+            0x02A3 => { HOVER_MAIN = -1; InvalidateRect(hwnd, null(), 0); 0 }
             WM_LBUTTONUP => {
                 let x = (lp as i16) as i32;
                 let y = ((lp >> 16) as i16) as i32;
@@ -279,6 +303,7 @@ mod app {
             WM_TIMER if wp == ANIM_TIMER => { animate_tick(); 0 }
             WM_CLOSE => { quit_animated(); 0 }
             WM_DESTROY => {
+                stop_animation();
                 let mut data = tray_data(hwnd);
                 Shell_NotifyIconW(NIM_DELETE, &mut data);
                 macro_engine::shutdown();
@@ -303,7 +328,7 @@ mod app {
             WM_ERASEBKGND => 1,
             WM_MOUSEMOVE => {
                 let y = ((lp >> 16) as i16) as i32;
-                let next = match y { 46..=85 => 0, 86..=125 => 1, 126..=165 => 2, 167..=206 => 3, _ => -1 };
+                let next = if (0..MENU_H).contains(&y) { 0 } else { -1 };
                 if next != HOVER_MENU {
                     HOVER_MENU = next;
                     InvalidateRect(hwnd, null(), 0);
@@ -313,13 +338,7 @@ mod app {
             WM_LBUTTONUP => {
                 let y = ((lp >> 16) as i16) as i32;
                 ShowWindow(hwnd, SW_HIDE);
-                match y {
-                    46..=85 => open_main(),
-                    86..=125 => toggle_setting(true),
-                    126..=165 => toggle_setting(false),
-                    167..=206 => { DestroyWindow(hwnd_main()); }, // Explicit tray Quit: instant.
-                    _ => {}
-                }
+                if (0..MENU_H).contains(&y) { DestroyWindow(hwnd_main()); }
                 0
             }
             WM_ACTIVATE => {
@@ -379,7 +398,7 @@ mod app {
             let x = (GetSystemMetrics(SM_CXSCREEN) - WIDTH) / 2;
             let y = (GetSystemMetrics(SM_CYSCREEN) - HEIGHT) / 2;
             let main = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST,
                 main_class.as_ptr(), title.as_ptr(), WS_POPUP,
                 x, y, WIDTH, HEIGHT, null_mut(), null_mut(), hinst, null(),
             );
@@ -404,8 +423,8 @@ mod app {
             if Shell_NotifyIconW(NIM_ADD, &mut tray) == 0 { DestroyWindow(main); return; }
             macro_engine::start(hinst);
             // Start in the tray. Double-click the icon to reveal the UI.
-            ShowWindow(main, SW_HIDE);
             ShowWindow(menu, SW_HIDE);
+            open_main();
 
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
