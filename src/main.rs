@@ -1,0 +1,396 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("offhours is a Windows-only application.");
+}
+
+#[cfg(windows)]
+mod macro_engine;
+
+#[cfg(windows)]
+mod app {
+    use super::macro_engine;
+    use std::{mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::atomic::{AtomicIsize, Ordering}};
+    use windows_sys::Win32::{
+        Foundation::{HWND, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        System::Threading::{CreateMutexW, GetLastError},
+        UI::{
+            Input::KeyboardAndMouse::*,
+            Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE},
+            WindowsAndMessaging::*,
+        },
+    };
+
+    const WIDTH: i32 = 288;
+    const HEIGHT: i32 = 186;
+    const MENU_W: i32 = 230;
+    const MENU_H: i32 = 207;
+    const TRAY_MSG: u32 = WM_APP + 10;
+    const ANIM_TIMER: usize = 1;
+    const ERROR_ALREADY_EXISTS_CODE: u32 = 183;
+    const COLOR_BG: u32 = 0x00111111;
+    const COLOR_ROW: u32 = 0x001F1F1F;
+    const COLOR_HOVER: u32 = 0x00292929;
+    const COLOR_DIVIDER: u32 = 0x00393939;
+    const COLOR_TEXT: u32 = 0x00F4F4F4;
+    const COLOR_MUTED: u32 = 0x00999999;
+    const COLOR_SWITCH_OFF: u32 = 0x00363636;
+    const COLOR_SWITCH_ON: u32 = 0x00DADADA;
+
+    static MAIN: AtomicIsize = AtomicIsize::new(0);
+    static MENU: AtomicIsize = AtomicIsize::new(0);
+    static ICON: AtomicIsize = AtomicIsize::new(0);
+
+    // All these values are accessed on the UI/message-loop thread only.
+    static mut ALPHA: i32 = 255;
+    static mut CLOSING: bool = false;
+    static mut TWEEN_MACRO: f32 = 1.0;
+    static mut TWEEN_FORTNITE: f32 = 1.0;
+    static mut HOVER_MENU: i32 = -1;
+
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+    fn hwnd_main() -> HWND { MAIN.load(Ordering::Relaxed) as HWND }
+    fn hwnd_menu() -> HWND { MENU.load(Ordering::Relaxed) as HWND }
+    fn icon() -> HICON { ICON.load(Ordering::Relaxed) as HICON }
+    fn rgb(r: u8, g: u8, b: u8) -> u32 { (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) }
+
+    unsafe fn fill(dc: HDC, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        let brush = CreateSolidBrush(color);
+        let rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush as _);
+    }
+
+    unsafe fn circle(dc: HDC, x: i32, y: i32, diameter: i32, color: u32) {
+        let brush = CreateSolidBrush(color);
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let oldbrush = SelectObject(dc, brush as _);
+        let oldpen = SelectObject(dc, pen as _);
+        Ellipse(dc, x, y, x + diameter, y + diameter);
+        SelectObject(dc, oldbrush);
+        SelectObject(dc, oldpen);
+        DeleteObject(brush as _);
+        DeleteObject(pen as _);
+    }
+
+    unsafe fn rounded(dc: HDC, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+        let brush = CreateSolidBrush(color);
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let ob = SelectObject(dc, brush as _);
+        let op = SelectObject(dc, pen as _);
+        RoundRect(dc, x, y, x + w, y + h, radius, radius);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(brush as _);
+        DeleteObject(pen as _);
+    }
+
+    unsafe fn text(dc: HDC, x: i32, y: i32, value: &str, color: u32, bold: bool, font_height: i32) {
+        let font_name = wide("Segoe UI");
+        let font = CreateFontW(
+            -font_height, 0, 0, 0, if bold { 600 } else { 400 },
+            0, 0, 0, DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32,
+            font_name.as_ptr(),
+        );
+        let old = SelectObject(dc, font as _);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, color);
+        let chars: Vec<u16> = value.encode_utf16().collect();
+        TextOutW(dc, x, y, chars.as_ptr(), chars.len() as i32);
+        SelectObject(dc, old);
+        DeleteObject(font as _);
+    }
+
+    unsafe fn toggle(dc: HDC, x: i32, y: i32, value: f32) {
+        let a = value.clamp(0.0, 1.0);
+        let bg = if a >= 0.5 { COLOR_SWITCH_ON } else { COLOR_SWITCH_OFF };
+        rounded(dc, x, y, 36, 21, 21, bg);
+        let knob_x = x + 3 + (15.0 * a).round() as i32;
+        circle(dc, knob_x, y + 3, 15, if a >= 0.5 { COLOR_BG } else { 0x00929292 });
+    }
+
+    unsafe fn paint_buffered(hwnd: HWND, menu: bool) {
+        let mut ps: PAINTSTRUCT = zeroed();
+        let screen = BeginPaint(hwnd, &mut ps);
+        if screen.is_null() { return; }
+        let (w, h) = if menu { (MENU_W, MENU_H) } else { (WIDTH, HEIGHT) };
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let oldbitmap = SelectObject(dc, bitmap as _);
+        fill(dc, 0, 0, w, h, COLOR_BG);
+
+        if menu {
+            if !icon().is_null() { DrawIconEx(dc, 16, 12, icon(), 19, 19, 0, null_mut(), DI_NORMAL); }
+            text(dc, 45, 15, "offhours", COLOR_TEXT, true, 13);
+            fill(dc, 0, 45, w, 1, COLOR_DIVIDER);
+            let ranges = [(46, 85), (86, 125), (126, 165), (167, 206)];
+            for (i, (top, bottom)) in ranges.iter().enumerate() {
+                if HOVER_MENU == i as i32 { fill(dc, 0, *top, w, bottom - top + 1, COLOR_HOVER); }
+            }
+            text(dc, 17, 59, "Open offhours", COLOR_TEXT, false, 13);
+            text(dc, 17, 99, "Drag macro", COLOR_TEXT, false, 13);
+            text(dc, 17, 139, "Fortnite only", COLOR_TEXT, false, 13);
+            toggle(dc, MENU_W - 53, 96, TWEEN_MACRO);
+            toggle(dc, MENU_W - 53, 136, TWEEN_FORTNITE);
+            fill(dc, 0, 166, w, 1, COLOR_DIVIDER);
+            text(dc, 17, 181, "Quit offhours", COLOR_TEXT, false, 13);
+        } else {
+            if !icon().is_null() { DrawIconEx(dc, 15, 12, icon(), 19, 19, 0, null_mut(), DI_NORMAL); }
+            text(dc, 45, 15, "offhours", COLOR_TEXT, true, 14);
+            text(dc, WIDTH - 50, 11, "−", COLOR_MUTED, false, 16);
+            text(dc, WIDTH - 27, 12, "×", COLOR_MUTED, false, 16);
+            fill(dc, 0, 44, WIDTH, 1, COLOR_DIVIDER);
+            text(dc, 18, 64, "drag macro", COLOR_TEXT, true, 13);
+            text(dc, 18, 108, "fortnite only", COLOR_TEXT, true, 13);
+            toggle(dc, WIDTH - 56, 62, TWEEN_MACRO);
+            toggle(dc, WIDTH - 56, 106, TWEEN_FORTNITE);
+            fill(dc, 0, 148, WIDTH, 1, COLOR_DIVIDER);
+            text(dc, 18, 163, "F  ·  scroll down  ·  hold P", COLOR_MUTED, false, 11);
+        }
+
+        BitBlt(screen, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, oldbitmap);
+        DeleteObject(bitmap as _);
+        DeleteDC(dc);
+        EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn animate_tick() {
+        let (macro_on, fn_only) = macro_engine::settings();
+        let target_macro = if macro_on { 1.0 } else { 0.0 };
+        let target_fn = if fn_only { 1.0 } else { 0.0 };
+        TWEEN_MACRO += (target_macro - TWEEN_MACRO) * 0.38;
+        TWEEN_FORTNITE += (target_fn - TWEEN_FORTNITE) * 0.38;
+        if (TWEEN_MACRO - target_macro).abs() < 0.015 { TWEEN_MACRO = target_macro; }
+        if (TWEEN_FORTNITE - target_fn).abs() < 0.015 { TWEEN_FORTNITE = target_fn; }
+        if !hwnd_main().is_null() { InvalidateRect(hwnd_main(), null(), 0); }
+        if !hwnd_menu().is_null() { InvalidateRect(hwnd_menu(), null(), 0); }
+
+        if CLOSING {
+            ALPHA = (ALPHA - 24).max(0);
+            SetLayeredWindowAttributes(hwnd_main(), 0, ALPHA as u8, LWA_ALPHA);
+            if ALPHA == 0 { DestroyWindow(hwnd_main()); return; }
+        } else if ALPHA < 255 {
+            ALPHA = (ALPHA + 28).min(255);
+            SetLayeredWindowAttributes(hwnd_main(), 0, ALPHA as u8, LWA_ALPHA);
+        }
+
+        if !CLOSING && ALPHA == 255 && TWEEN_MACRO == target_macro && TWEEN_FORTNITE == target_fn {
+            KillTimer(hwnd_main(), ANIM_TIMER);
+        }
+    }
+
+    unsafe fn animate() {
+        let wnd = hwnd_main();
+        if !wnd.is_null() { SetTimer(wnd, ANIM_TIMER, 8, None); }
+    }
+
+    unsafe fn toggle_setting(first: bool) {
+        let (a, b) = macro_engine::settings();
+        if first { macro_engine::configure(!a, b); } else { macro_engine::configure(a, !b); }
+        animate();
+        InvalidateRect(hwnd_main(), null(), 0);
+        InvalidateRect(hwnd_menu(), null(), 0);
+    }
+
+    unsafe fn open_main() {
+        if hwnd_main().is_null() { return; }
+        CLOSING = false;
+        ALPHA = 0;
+        SetLayeredWindowAttributes(hwnd_main(), 0, 0, LWA_ALPHA);
+        ShowWindow(hwnd_main(), SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd_main());
+        animate();
+    }
+
+    unsafe fn quit_animated() {
+        if CLOSING { return; }
+        CLOSING = true;
+        if !hwnd_menu().is_null() { ShowWindow(hwnd_menu(), SW_HIDE); }
+        if IsWindowVisible(hwnd_main()) == 0 {
+            DestroyWindow(hwnd_main());
+        } else {
+            animate();
+        }
+    }
+
+    unsafe fn show_context_menu() {
+        if hwnd_menu().is_null() { return; }
+        let mut p: POINT = zeroed();
+        GetCursorPos(&mut p);
+        let x = (p.x - MENU_W + 15).clamp(0, GetSystemMetrics(SM_CXSCREEN) - MENU_W);
+        let y = (p.y - MENU_H + 10).clamp(0, GetSystemMetrics(SM_CYSCREEN) - MENU_H);
+        HOVER_MENU = -1;
+        SetWindowPos(hwnd_menu(), HWND_TOPMOST, x, y, MENU_W, MENU_H, SWP_SHOWWINDOW);
+        SetForegroundWindow(hwnd_menu());
+        InvalidateRect(hwnd_menu(), null(), 0);
+    }
+
+    unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_PAINT => { paint_buffered(hwnd, false); 0 }
+            WM_ERASEBKGND => 1,
+            WM_NCHITTEST => {
+                let mut p: POINT = zeroed();
+                GetCursorPos(&mut p);
+                ScreenToClient(hwnd, &mut p);
+                if p.y >= 0 && p.y < 43 && p.x >= 0 && p.x < WIDTH - 57 { HTCAPTION as LRESULT }
+                else { HTCLIENT as LRESULT }
+            }
+            WM_LBUTTONUP => {
+                let x = (lp as i16) as i32;
+                let y = ((lp >> 16) as i16) as i32;
+                if y < 44 {
+                    if x >= WIDTH - 31 { quit_animated(); }
+                    else if x >= WIDTH - 57 { ShowWindow(hwnd, SW_HIDE); }
+                } else if (50..100).contains(&y) { toggle_setting(true); }
+                else if (100..148).contains(&y) { toggle_setting(false); }
+                0
+            }
+            WM_TIMER if wp == ANIM_TIMER => { animate_tick(); 0 }
+            WM_CLOSE => { quit_animated(); 0 }
+            WM_DESTROY => {
+                let mut data = tray_data(hwnd);
+                Shell_NotifyIconW(NIM_DELETE, &mut data);
+                macro_engine::shutdown();
+                PostQuitMessage(0);
+                0
+            }
+            TRAY_MSG => {
+                match lp as u32 {
+                    WM_LBUTTONDBLCLK => open_main(),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(),
+                    _ => {}
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_PAINT => { paint_buffered(hwnd, true); 0 }
+            WM_ERASEBKGND => 1,
+            WM_MOUSEMOVE => {
+                let y = ((lp >> 16) as i16) as i32;
+                let next = match y { 46..=85 => 0, 86..=125 => 1, 126..=165 => 2, 167..=206 => 3, _ => -1 };
+                if next != HOVER_MENU {
+                    HOVER_MENU = next;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let y = ((lp >> 16) as i16) as i32;
+                ShowWindow(hwnd, SW_HIDE);
+                match y {
+                    46..=85 => open_main(),
+                    86..=125 => toggle_setting(true),
+                    126..=165 => toggle_setting(false),
+                    167..=206 => DestroyWindow(hwnd_main()), // Explicit tray Quit: instant.
+                    _ => {}
+                }
+                0
+            }
+            WM_ACTIVATE => {
+                if (wp as u32 & 0xffff) == WA_INACTIVE as u32 { ShowWindow(hwnd, SW_HIDE); }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+        let mut data: NOTIFYICONDATAW = zeroed();
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = hwnd;
+        data.uID = 1;
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = TRAY_MSG;
+        data.hIcon = icon();
+        let tip = wide("offhours • Drag Macro");
+        data.szTip[..tip.len()].copy_from_slice(&tip);
+        data
+    }
+
+    unsafe fn register_class(hinst: HINSTANCE, name: &[u16], proc: WNDPROC) -> bool {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: proc,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: icon(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: name.as_ptr(),
+        };
+        RegisterClassW(&wc) != 0
+    }
+
+    pub fn run() {
+        unsafe {
+            // Unique across the current desktop/session; launching again does absolutely nothing.
+            let mutex_name = wide("Local\\offhours.drag-macro.single-instance.v1");
+            let guard = CreateMutexW(null(), 1, mutex_name.as_ptr());
+            if guard.is_null() || GetLastError() == ERROR_ALREADY_EXISTS_CODE { return; }
+
+            let hinst = GetModuleHandleW(null());
+            let hicon = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) as HICON;
+            ICON.store(hicon as isize, Ordering::Relaxed);
+
+            let main_class = wide("offhours_drag_main");
+            let menu_class = wide("offhours_drag_context");
+            if !register_class(hinst, &main_class, Some(main_proc)) ||
+                !register_class(hinst, &menu_class, Some(menu_proc)) { return; }
+
+            let title = wide("offhours");
+            let x = (GetSystemMetrics(SM_CXSCREEN) - WIDTH) / 2;
+            let y = (GetSystemMetrics(SM_CYSCREEN) - HEIGHT) / 2;
+            let main = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                main_class.as_ptr(), title.as_ptr(), WS_POPUP,
+                x, y, WIDTH, HEIGHT, null_mut(), null_mut(), hinst, null(),
+            );
+            if main.is_null() { return; }
+            MAIN.store(main as isize, Ordering::Relaxed);
+            let menu = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                menu_class.as_ptr(), title.as_ptr(), WS_POPUP,
+                0, 0, MENU_W, MENU_H, null_mut(), null_mut(), hinst, null(),
+            );
+            MENU.store(menu as isize, Ordering::Relaxed);
+            if menu.is_null() { DestroyWindow(main); return; }
+
+            let (on, fn_only) = macro_engine::settings();
+            TWEEN_MACRO = if on { 1.0 } else { 0.0 };
+            TWEEN_FORTNITE = if fn_only { 1.0 } else { 0.0 };
+            SetLayeredWindowAttributes(main, 0, 255, LWA_ALPHA);
+
+            let mut tray = tray_data(main);
+            if Shell_NotifyIconW(NIM_ADD, &mut tray) == 0 { DestroyWindow(main); return; }
+            macro_engine::start(hinst);
+            // Start in the tray. Double-click the icon to reveal the UI.
+            ShowWindow(main, SW_HIDE);
+            ShowWindow(menu, SW_HIDE);
+
+            let mut msg: MSG = zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            // The mutex handle is intentionally retained until process termination.
+            let _ = guard;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn main() { app::run(); }
