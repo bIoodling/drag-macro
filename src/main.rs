@@ -50,8 +50,8 @@ mod app {
 
     const WIDTH: i32 = 288;
     const HEIGHT: i32 = 146;
-    const MENU_W: i32 = 110;
-    const MENU_H: i32 = 40;
+    const MENU_W: i32 = 76;
+    const MENU_H: i32 = 32;
     const TRAY_MSG: u32 = WM_APP + 10;
     const ANIM_TIMER: usize = 1;
     const ERROR_ALREADY_EXISTS_CODE: u32 = 183;
@@ -173,13 +173,24 @@ mod app {
 
         if menu {
             if HOVER_MENU == 0 { rounded(dc, 4, 4, MENU_W-8, MENU_H-8, 8, COLOR_HOVER); }
-            text(dc, 18, 11, "Exit", COLOR_TEXT, false, 13);
+            text(dc, 13, 7, "Exit", COLOR_TEXT, false, 13);
         } else {
             text(dc, 18, 15, "offhours", COLOR_TEXT, true, 14);
-            if HOVER_MAIN == 0 { rounded(dc, WIDTH-57, 7, 25, 29, 6, COLOR_TEXT); }
-            if HOVER_MAIN == 1 { rounded(dc, WIDTH-31, 7, 25, 29, 6, COLOR_TEXT); }
-            text(dc, WIDTH - 50, 11, "−", if HOVER_MAIN == 0 { COLOR_BG } else { COLOR_MUTED }, false, 16);
-            text(dc, WIDTH - 27, 12, "×", if HOVER_MAIN == 1 { COLOR_BG } else { COLOR_MUTED }, false, 16);
+            for i in 0..2 {
+                let cx = WIDTH - 45 + i*26;
+                let cy = 22;
+                let hovered = HOVER_MAIN == i;
+                if hovered { rounded(dc, cx-12, cy-12, 24, 24, 6, COLOR_TEXT); }
+                let pen = CreatePen(PS_SOLID, 1, if hovered { COLOR_BG } else { COLOR_MUTED });
+                let old = SelectObject(dc, pen as _);
+                if i == 0 {
+                    MoveToEx(dc, cx-4, cy, null_mut()); LineTo(dc, cx+5, cy);
+                } else {
+                    MoveToEx(dc, cx-3, cy-3, null_mut()); LineTo(dc, cx+4, cy+4);
+                    MoveToEx(dc, cx+3, cy-3, null_mut()); LineTo(dc, cx-4, cy+4);
+                }
+                SelectObject(dc, old); DeleteObject(pen as _);
+            }
             fill(dc, 0, 44, WIDTH, 1, COLOR_DIVIDER);
             text(dc, 18, 64, "drag macro", COLOR_TEXT, true, 13);
             text(dc, 18, 108, "fortnite only", COLOR_TEXT, true, 13);
@@ -259,10 +270,24 @@ mod app {
 
     unsafe fn show_context_menu() {
         if hwnd_menu().is_null() { return; }
-        let mut p: POINT = zeroed();
-        GetCursorPos(&mut p);
-        let x = (p.x - MENU_W + 15).clamp(0, GetSystemMetrics(SM_CXSCREEN) - MENU_W);
-        let y = (p.y - MENU_H + 10).clamp(0, GetSystemMetrics(SM_CYSCREEN) - MENU_H);
+        #[repr(C)]
+        struct TrayIdentifier { cb_size: u32, hwnd: HWND, id: u32, guid: [u8;16] }
+        #[link(name = "shell32")]
+        extern "system" { fn Shell_NotifyIconGetRect(id: *const TrayIdentifier, rect: *mut RECT) -> i32; }
+        let id = TrayIdentifier { cb_size: size_of::<TrayIdentifier>() as u32, hwnd: hwnd_main(), id: 1, guid: [0;16] };
+        let mut rect: RECT = zeroed();
+        if Shell_NotifyIconGetRect(&id, &mut rect) < 0 {
+            let mut p: POINT = zeroed();
+            GetCursorPos(&mut p);
+            rect = RECT { left: p.x-8, right: p.x+8, top: p.y-8, bottom: p.y+8 };
+        }
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(monitor, &mut info);
+        let bounds = info.rcMonitor;
+        let x = ((rect.left + rect.right - MENU_W)/2).clamp(bounds.left, (bounds.right-MENU_W).max(bounds.left));
+        let y = if rect.top-MENU_H-4 >= bounds.top { rect.top-MENU_H-4 } else { rect.bottom+4 };
         HOVER_MENU = -1;
         SetWindowPos(hwnd_menu(), HWND_TOPMOST, x, y, MENU_W, MENU_H, SWP_SHOWWINDOW);
         SetForegroundWindow(hwnd_menu());
