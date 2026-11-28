@@ -23,6 +23,31 @@ mod app {
         },
     };
 
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            attribute: u32,
+            value: *const std::ffi::c_void,
+            bytes: u32,
+        ) -> i32;
+    }
+
+    unsafe fn round_corners(hwnd: HWND) {
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33; DWMWCP_ROUND = 2.
+        let preference: i32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd, 33, &preference as *const _ as *const _,
+            std::mem::size_of_val(&preference) as u32,
+        );
+        // DWMWA_BORDER_COLOR = 34; DWMWA_COLOR_NONE = 0xFFFFFFFE.
+        let border: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(
+            hwnd, 34, &border as *const _ as *const _,
+            std::mem::size_of_val(&border) as u32,
+        );
+    }
+
     const WIDTH: i32 = 288;
     const HEIGHT: i32 = 186;
     const MENU_W: i32 = 230;
@@ -360,12 +385,14 @@ mod app {
             );
             if main.is_null() { return; }
             MAIN.store(main as isize, Ordering::Relaxed);
+            round_corners(main);
             let menu = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 menu_class.as_ptr(), title.as_ptr(), WS_POPUP,
                 0, 0, MENU_W, MENU_H, null_mut(), null_mut(), hinst, null(),
             );
             MENU.store(menu as isize, Ordering::Relaxed);
+            if !menu.is_null() { round_corners(menu); }
             if menu.is_null() { DestroyWindow(main); return; }
 
             let (on, fn_only) = macro_engine::settings();
