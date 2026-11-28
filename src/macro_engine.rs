@@ -5,7 +5,7 @@
  //! Only a keyboard hook and one sleeping worker thread are alive in the tray.
  //! There is NO tight polling loop, artificial repeated click, or AHK runtime.
 use std::{
-    mem::{size_of, zeroed},
+    mem::size_of,
     ptr::null_mut,
     sync::{
         atomic::{AtomicBool, AtomicIsize, Ordering},
@@ -20,11 +20,11 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-            KBDLLHOOKSTRUCT, LLKHF_INJECTED, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+            MOUSEEVENTF_WHEEL, MOUSEINPUT,
         },
         WindowsAndMessaging::{
             CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, SetWindowsHookExW,
-            UnhookWindowsHookEx, HHOOK, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+            UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
             WM_SYSKEYUP,
         },
     },
