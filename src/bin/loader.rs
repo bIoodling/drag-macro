@@ -29,7 +29,7 @@ fn main() {
         error(&format!("Unable to create offhours installation folder:\n{err}"));
         return;
     }
-    let target = directory.join("offhours.exe");
+    let target = directory.join("offhours-drag-macro.exe");
     let tmp = directory.join("offhours-install.tmp");
     let app = include_bytes!("../../payload/offhours.exe");
 
@@ -70,6 +70,13 @@ fn main() {
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+    }
+
+    // Remove the downloaded loader after it exits, leaving the installed application.
+    if let Ok(loader) = env::current_exe() {
+        let escaped = loader.to_string_lossy().replace("'", "''");
+        let script = format!("Start-Sleep -Milliseconds 800; Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue", escaped);
+        let _ = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]).creation_flags(CREATE_NO_WINDOW).spawn();
     }
 
     // Successful install: launch the tray-only app; loader then exits.
