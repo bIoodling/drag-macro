@@ -13,12 +13,11 @@ mod app {
     use super::macro_engine;
     use std::{mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::atomic::{AtomicIsize, Ordering}};
     use windows_sys::Win32::{
-        Foundation::{HWND, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{GetLastError, HWND, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
-        System::Threading::{CreateMutexW, GetLastError},
+        System::Threading::CreateMutexW,
         UI::{
-            Input::KeyboardAndMouse::*,
             Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE},
             WindowsAndMessaging::*,
         },
@@ -293,7 +292,7 @@ mod app {
                     46..=85 => open_main(),
                     86..=125 => toggle_setting(true),
                     126..=165 => toggle_setting(false),
-                    167..=206 => DestroyWindow(hwnd_main()), // Explicit tray Quit: instant.
+                    167..=206 => { DestroyWindow(hwnd_main()); }, // Explicit tray Quit: instant.
                     _ => {}
                 }
                 0
