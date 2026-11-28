@@ -9,7 +9,7 @@ jobs:
   build:
     runs-on: windows-2025
     permissions:
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -34,6 +34,18 @@ jobs:
         run: |
           if (!(Test-Path target/release/offhours.exe) -or !(Test-Path target/release/loader.exe)) { throw "Missing executable" }
           Get-Item target/release/offhours.exe, target/release/loader.exe | Select-Object Name, Length
+      - name: Publish direct-download GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v1.0.0"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag target/release/loader.exe target/release/offhours.exe --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag target/release/loader.exe target/release/offhours.exe --target main --title "offhours v1.0.0" --notes "Native Rust Fortnite drag macro with a custom dark system-tray UI. Download loader.exe to install."
+          }
       - name: Upload installer and optional standalone app
         uses: actions/upload-artifact@v4
         with:
